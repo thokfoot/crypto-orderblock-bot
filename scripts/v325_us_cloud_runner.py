@@ -45,10 +45,10 @@ except ModuleNotFoundError:
     )
     from market_data_fallback import fetch_live_reference_spot, fetch_resilient_1m_bars
 
-# Ensure UTF-8 output
-if sys.platform == "win32":
+# Ensure UTF-8 line-buffered output so logs flush immediately on cloud runners
+if hasattr(sys.stdout, "reconfigure"):
     try:
-        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
     except Exception:
         pass
 
@@ -312,6 +312,7 @@ def run_us_engine(test_mode: bool = False):
                 print(warn)
                 send_telegram(warn)
         else:
+            process_normal_bars = True
             if guard.stale_polls > 0:
                 if not closed.empty:
                     latest_ts = closed.index[-1]
@@ -355,63 +356,61 @@ def run_us_engine(test_mode: bool = False):
                             )
                             print(msg)
                             send_telegram(msg)
-                        continue
-
-                    # Recovery succeeded: clear outage & gap alert guards
-                    guard.on_recovery_success()
-                    last_processed = latest_ts
-
-                    if recovery["action"] == "DISCARD_AND_RESUME":
-                        msg = (
-                            f"ℹ️ [US DATA RESTORED] {sym}: feed reconnected at {bar_time}. "
-                            f"Blackout candles discarded to prevent retrospective backfilling. "
-                            f"Resuming live forward monitoring."
-                        )
-                        print(msg)
-                        send_telegram(msg)
-                        continue
-                    elif recovery["action"] == "OUTAGE_EXIT_STOP":
-                        exit_price = recovery["exit_price"]
-                        pnl = ((exit_price - entry_fill) / entry_fill) * 100.0 if in_trade else -1.0
-                        msg = (
-                            f"🛑 <b>[US PAPER SIGNAL — STOP OUTAGE EXIT]</b>\n"
-                            f"• <b>Stock:</b> {sym}\n"
-                            f"• <b>Observable Exit Price:</b> ${exit_price:.2f}\n"
-                            f"• <b>Indicative P&L:</b> {pnl:.2f}%\n"
-                            f"• <b>Reconnection Time:</b> {bar_time}\n"
-                            f"• <b>Execution Uncertainty:</b> TRUE (Stop crossed during blackout; recorded at observable price)"
-                        )
-                        print(msg)
-                        send_telegram(msg)
-                        terminal = True
-                        break
-                    elif recovery["action"] == "OUTAGE_EXIT_TARGET":
-                        exit_price = recovery["exit_price"]
-                        pnl = ((exit_price - entry_fill) / entry_fill) * 100.0 if in_trade else 2.0
-                        msg = (
-                            f"🎯 <b>[US PAPER SIGNAL — TARGET LEVEL HIT (POST-OUTAGE)]</b>\n"
-                            f"• <b>Stock:</b> {sym}\n"
-                            f"• <b>Observable Exit Price:</b> ${exit_price:.2f}\n"
-                            f"• <b>Indicative P&L:</b> {pnl:.2f}%\n"
-                            f"• <b>Reconnection Time:</b> {bar_time}\n"
-                            f"• <b>Execution Uncertainty:</b> TRUE (Target reached during/after feed recovery)"
-                        )
-                        print(msg)
-                        send_telegram(msg)
-                        terminal = True
-                        break
+                        process_normal_bars = False
                     else:
-                        msg = (
-                            f"ℹ️ [US DATA RESTORED] {sym}: feed resumed at {bar_time}. "
-                            f"Trade active (Current: ${latest_c:.2f}, SL: ${sl:.2f}, TP: ${tp:.2f})."
-                        )
-                        print(msg)
-                        send_telegram(msg)
-                        continue
+                        # Recovery succeeded: clear outage & gap alert guards
+                        guard.on_recovery_success()
+                        last_processed = latest_ts
 
-            stale_polls = 0
-            stale_alert_sent = False
-            if not closed.empty:
+                        if recovery["action"] == "DISCARD_AND_RESUME":
+                            msg = (
+                                f"ℹ️ [US DATA RESTORED] {sym}: feed reconnected at {bar_time}. "
+                                f"Blackout candles discarded to prevent retrospective backfilling. "
+                                f"Resuming live forward monitoring."
+                            )
+                            print(msg)
+                            send_telegram(msg)
+                            process_normal_bars = False
+                        elif recovery["action"] == "OUTAGE_EXIT_STOP":
+                            exit_price = recovery["exit_price"]
+                            pnl = ((exit_price - entry_fill) / entry_fill) * 100.0 if in_trade else -1.0
+                            msg = (
+                                f"🛑 <b>[US PAPER SIGNAL — STOP OUTAGE EXIT]</b>\n"
+                                f"• <b>Stock:</b> {sym}\n"
+                                f"• <b>Observable Exit Price:</b> ${exit_price:.2f}\n"
+                                f"• <b>Indicative P&L:</b> {pnl:.2f}%\n"
+                                f"• <b>Reconnection Time:</b> {bar_time}\n"
+                                f"• <b>Execution Uncertainty:</b> TRUE (Stop crossed during blackout; recorded at observable price)"
+                            )
+                            print(msg)
+                            send_telegram(msg)
+                            terminal = True
+                            break
+                        elif recovery["action"] == "OUTAGE_EXIT_TARGET":
+                            exit_price = recovery["exit_price"]
+                            pnl = ((exit_price - entry_fill) / entry_fill) * 100.0 if in_trade else 2.0
+                            msg = (
+                                f"🎯 <b>[US PAPER SIGNAL — TARGET LEVEL HIT (POST-OUTAGE)]</b>\n"
+                                f"• <b>Stock:</b> {sym}\n"
+                                f"• <b>Observable Exit Price:</b> ${exit_price:.2f}\n"
+                                f"• <b>Indicative P&L:</b> {pnl:.2f}%\n"
+                                f"• <b>Reconnection Time:</b> {bar_time}\n"
+                                f"• <b>Execution Uncertainty:</b> TRUE (Target reached during/after feed recovery)"
+                            )
+                            print(msg)
+                            send_telegram(msg)
+                            terminal = True
+                            break
+                        else:
+                            msg = (
+                                f"ℹ️ [US DATA RESTORED] {sym}: feed resumed at {bar_time}. "
+                                f"Trade active (Current: ${latest_c:.2f}, SL: ${sl:.2f}, TP: ${tp:.2f})."
+                            )
+                            print(msg)
+                            send_telegram(msg)
+                            process_normal_bars = False
+
+            if process_normal_bars and not closed.empty:
                 post = closed.loc[
                     (closed.index >= pd.Timestamp(window_start))
                     & (closed.index < pd.Timestamp(window_end))
@@ -527,4 +526,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--test", action="store_true", help="Run in test mode")
     args = parser.parse_args()
-    run_us_engine(test_mode=args.test)
+    try:
+        run_us_engine(test_mode=args.test)
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        if "Telegram" not in str(exc):
+            try:
+                send_telegram(f"❌ [US ENGINE CRASH] {type(exc).__name__}: {exc}")
+            except Exception:
+                pass
+        raise

@@ -45,12 +45,33 @@ jobs:
 
       - name: Launch Autonomous Engine
         env:
+          PYTHONUNBUFFERED: "1"
           AUTOMATION_TELEGRAM_BOT_TOKEN: ${{ secrets.AUTOMATION_TELEGRAM_BOT_TOKEN }}
           AUTOMATION_TELEGRAM_CHAT_ID: ${{ secrets.AUTOMATION_TELEGRAM_CHAT_ID }}
           TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
         run: |
           if [ "${{ github.event_name == 'workflow_dispatch' && inputs.test_mode }}" = "true" ]; then
-            python scripts/v325_nse_cloud_runner.py --test
+            python -u scripts/v325_nse_cloud_runner.py --test
           else
-            python scripts/v325_nse_cloud_runner.py
+            python -u scripts/v325_nse_cloud_runner.py
           fi
+
+      - name: Notify Telegram on Workflow Failure
+        if: failure()
+        env:
+          BOT_TOKEN: ${{ secrets.AUTOMATION_TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.AUTOMATION_TELEGRAM_CHAT_ID }}
+        run: |
+          python - <<'PY'
+          import json, os, urllib.request
+          token, chat_id = os.getenv("BOT_TOKEN"), os.getenv("CHAT_ID")
+          if token and chat_id:
+              run_url = f"https://github.com/{os.getenv('GITHUB_REPOSITORY')}/actions/runs/{os.getenv('GITHUB_RUN_ID')}"
+              msg = f"❌ [NSE WORKFLOW FAILED] GitHub Actions run failed/terminated before clean exit.\nRun: {run_url}"
+              req = urllib.request.Request(
+                  f"https://api.telegram.org/bot{token}/sendMessage",
+                  data=json.dumps({"chat_id": chat_id, "text": msg}).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+              )
+              urllib.request.urlopen(req, timeout=10).read()
+          PY

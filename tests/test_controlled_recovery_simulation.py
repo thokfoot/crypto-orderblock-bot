@@ -617,6 +617,8 @@ class ControlledRecoverySimulationTests(unittest.TestCase):
 
         # TOTAL DISPATCHED: 5 messages over 10 ticks! Zero spam!
         self.assertEqual(len(sent_messages), 5)
+        # All 9 non-terminal polls (including Ticks 3-5 gap and Tick 6 restore) MUST sleep 20s (no 0-sleep spin)
+        self.assertEqual(mock_sleep.call_count, 9)
 
     @patch("scripts.v325_us_cloud_runner.fetch_live_reference_spot", return_value={"price": 200.0, "source": "Google Finance"})
     @patch("scripts.v325_us_cloud_runner.time.sleep", return_value=None)
@@ -791,6 +793,64 @@ class ControlledRecoverySimulationTests(unittest.TestCase):
 
         # TOTAL DISPATCHED: 6 messages! Zero spam!
         self.assertEqual(len(sent_messages), 6)
+        # All 9 non-terminal polls (including Ticks 3-5 gap and Tick 6 restore) MUST sleep 20s (no 0-sleep spin)
+        self.assertEqual(mock_sleep.call_count, 9)
+
+    @patch("scripts.v325_us_cloud_runner.fetch_live_reference_spot", return_value={"price": 200.0, "source": "Google Finance"})
+    @patch("scripts.v325_us_cloud_runner.time.sleep", return_value=None)
+    @patch("scripts.v325_us_cloud_runner.send_telegram")
+    @patch("scripts.v325_us_cloud_runner.get_et_now")
+    @patch("scripts.v325_us_cloud_runner.fetch_1m_bars")
+    def test_us_runner_exits_cleanly_at_window_end_while_in_incomplete_recovery(
+        self, mock_fetch, mock_now, mock_telegram, mock_sleep, mock_spot
+    ):
+        """
+        Regression test for 2026-12-02 US runner spin-loop crash:
+        Even if RECOVERY_DATA_INCOMPLETE persists through 11:00 ET, the runner must
+        sleep between polls and terminate cleanly at window_end with a stand-down alert.
+        """
+        from scripts.v325_us_cloud_runner import run_us_engine
+
+        ET = ZoneInfo("America/New_York")
+        session_date = dt.date(2026, 11, 25)
+        t_0945 = pd.Timestamp(dt.datetime.combine(session_date, dt.time(9, 45), tzinfo=ET))
+        t_1004 = pd.Timestamp(dt.datetime.combine(session_date, dt.time(10, 4), tzinfo=ET))
+        t_1059 = pd.Timestamp(dt.datetime.combine(session_date, dt.time(10, 59), tzinfo=ET))
+        t_1100 = pd.Timestamp(dt.datetime.combine(session_date, dt.time(11, 0), tzinfo=ET))
+
+        or_range = pd.date_range(t_0945, t_1004, freq="min")
+        df_aapl = pd.DataFrame(
+            {"Open": [200.0] + [201.0] * 19, "High": [202.5] * 20, "Low": [199.5] * 20, "Close": [201.0] * 19 + [202.0], "Volume": [1000] * 20},
+            index=or_range,
+        )
+        df_msft = pd.DataFrame(
+            {"Open": [300.0] + [301.0] * 19, "High": [302.0] * 20, "Low": [299.0] * 20, "Close": [301.0] * 19 + [301.5], "Volume": [1000] * 20},
+            index=or_range,
+        )
+        # Missing 10:05..10:58 -> RECOVERY_DATA_INCOMPLETE when polled after stale tick
+        df_gap_end = pd.DataFrame(
+            {"Open": [202.0, 201.5, 201.6], "High": [202.4, 202.0, 202.1], "Low": [201.0, 201.0, 201.1], "Close": [202.0, 201.6, 201.8], "Volume": [1000, 1000, 1000]},
+            index=[t_1004, t_1059, t_1100],
+        )
+
+        mock_now.side_effect = [
+            dt.datetime.combine(session_date, dt.time(10, 5, 0), tzinfo=ET),
+            dt.datetime.combine(session_date, dt.time(10, 5, 0), tzinfo=ET),
+            dt.datetime.combine(session_date, dt.time(10, 5, 0), tzinfo=ET),
+            dt.datetime.combine(session_date, dt.time(10, 5, 0), tzinfo=ET),
+            dt.datetime.combine(session_date, dt.time(10, 5, 5), tzinfo=ET),
+            dt.datetime.combine(session_date, dt.time(10, 10, 0), tzinfo=ET),   # Stale poll 1
+            dt.datetime.combine(session_date, dt.time(10, 59, 30), tzinfo=ET),  # Gap poll before close -> must sleep
+            dt.datetime.combine(session_date, dt.time(11, 0, 5), tzinfo=ET),    # Gap poll at close -> must exit!
+        ]
+        mock_fetch.side_effect = [df_aapl, df_msft, df_aapl, df_aapl, df_gap_end, df_gap_end]
+
+        with patch.dict("scripts.v325_us_cloud_runner.US_SECTORS", {"MegaCap_Tech": ["AAPL", "MSFT"]}, clear=True):
+            run_us_engine(test_mode=False)
+
+        sent = [c[0][0] for c in mock_telegram.call_args_list]
+        self.assertEqual(mock_sleep.call_count, 2, "Stale poll and pre-close gap poll must both sleep 20s")
+        self.assertTrue(any("[US STAND DOWN]" in m for m in sent), "Must emit window-close stand down despite ongoing gap")
 
 
 if __name__ == "__main__":

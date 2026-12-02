@@ -47,10 +47,10 @@ except ModuleNotFoundError:
 IST_ZONE_NAME = "Asia/Kolkata"
 IST = ZoneInfo(IST_ZONE_NAME)
 
-# Ensure UTF-8 output
-if sys.platform == "win32":
+# Ensure UTF-8 line-buffered output so logs flush immediately on cloud runners
+if hasattr(sys.stdout, "reconfigure"):
     try:
-        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
     except Exception:
         pass
 
@@ -444,174 +444,174 @@ def run_monitoring_loop(candidate: dict[str, Any], is_test: bool = False) -> Non
                 print(msg)
                 send_telegram(msg)
         else:
+            process_normal_bars = True
             if guard.stale_polls > 0:
                 completed = completed_1m_bars(df, now, IST_ZONE_NAME)
                 if completed.empty:
-                    continue
-
-                latest_ts = completed.index[-1]
-                latest_bar = completed.iloc[-1]
-                latest_c = float(latest_bar["Close"])
-                latest_h = float(latest_bar["High"])
-                latest_l = float(latest_bar["Low"])
-                bar_time = latest_ts.strftime("%H:%M:%S IST")
-
-                # Slice all completed bars formed during the outage window
-                blackout_bars = (
-                    completed.loc[completed.index > last_processed]
-                    if last_processed is not None
-                    else completed.iloc[[-1]]
-                )
-                if blackout_bars.empty:
-                    blackout_bars = completed.iloc[[-1]]
-
-                recovery = evaluate_stale_recovery(
-                    in_trade,
-                    latest_bar,
-                    trigger,
-                    sl,
-                    tp,
-                    blackout_bars=blackout_bars,
-                    last_processed_ts=last_processed,
-                    expected_latest_ts=latest_ts,
-                    exchange="NSE",
-                )
-
-                if recovery["action"] == "RECOVERY_DATA_INCOMPLETE":
-                    if guard.on_incomplete_recovery():
-                        missing_preview = ", ".join(recovery["missing_bars"][:3])
-                        if recovery["missing_count"] > 3:
-                            missing_preview += f" (+{recovery['missing_count'] - 3} more)"
-                        msg = (
-                            f"⚠️ *[NSE DATA GAP / RECOVERY INCOMPLETE]*\n"
-                            f"• Stock: *{clean_sym}*\n"
-                            f"• Missing Candles: `{recovery['missing_count']}` ({missing_preview})\n"
-                            f"• Action: Signal monitoring paused; cannot safely determine trade state from incomplete data."
-                        )
-                        print(msg)
-                        send_telegram(msg)
-                    continue
-
-                # Recovery succeeded: clear outage & gap alert guards
-                guard.on_recovery_success()
-                last_processed = latest_ts
-
-                if recovery["action"] == "DISCARD_AND_RESUME":
-                    msg = (
-                        f"ℹ️ [NSE DATA RESTORED] {clean_sym}: feed reconnected at {bar_time}. "
-                        f"Blackout candles discarded to prevent retrospective backfilling. "
-                        f"Resuming live forward monitoring."
-                    )
-                    print(msg)
-                    send_telegram(msg)
-                    continue
-                elif recovery["action"] == "OUTAGE_EXIT_STOP":
-                    exit_price = recovery["exit_price"]
-                    exit_msg = (
-                        f"🛑 *[NSE PAPER SIGNAL — STOP OUTAGE EXIT]*\n"
-                        f"• Stock: *{clean_sym}*\n"
-                        f"• Observable Exit Price: `₹{exit_price:.2f}`\n"
-                        f"• Reconnection Time: `{bar_time}`\n"
-                        f"• Execution Uncertainty: *TRUE (Stop crossed during data blackout; recorded at observable market price)*"
-                    )
-                    print(exit_msg)
-                    send_telegram(exit_msg)
-                    terminal = True
-                    break
-                elif recovery["action"] == "OUTAGE_EXIT_TARGET":
-                    exit_price = recovery["exit_price"]
-                    tp_msg = (
-                        f"🎯 *[NSE PAPER SIGNAL — TARGET LEVEL HIT (POST-OUTAGE)]*\n"
-                        f"• Stock: *{clean_sym}*\n"
-                        f"• Observable Exit Price: `₹{exit_price:.2f}`\n"
-                        f"• Reconnection Time: `{bar_time}`\n"
-                        f"• Execution Uncertainty: *TRUE (Target reached during/after feed outage)*"
-                    )
-                    print(tp_msg)
-                    send_telegram(tp_msg)
-                    terminal = True
-                    break
+                    process_normal_bars = False
                 else:
-                    msg = (
-                        f"ℹ️ [NSE DATA RESTORED] {clean_sym}: feed resumed at {bar_time}. "
-                        f"Trade active (Current: ₹{latest_c:.2f}, SL: ₹{sl:.2f}, TP: ₹{tp:.2f})."
+                    latest_ts = completed.index[-1]
+                    latest_bar = completed.iloc[-1]
+                    latest_c = float(latest_bar["Close"])
+                    latest_h = float(latest_bar["High"])
+                    latest_l = float(latest_bar["Low"])
+                    bar_time = latest_ts.strftime("%H:%M:%S IST")
+
+                    # Slice all completed bars formed during the outage window
+                    blackout_bars = (
+                        completed.loc[completed.index > last_processed]
+                        if last_processed is not None
+                        else completed.iloc[[-1]]
                     )
-                    print(msg)
-                    send_telegram(msg)
-                    continue
+                    if blackout_bars.empty:
+                        blackout_bars = completed.iloc[[-1]]
 
-            stale_polls = 0
-            stale_alert_sent = False
-            completed = completed_1m_bars(df, now, IST_ZONE_NAME)
-            post_gate = completed.loc[
-                (completed.index > last_processed)
-                & (completed.index.time >= datetime.time(9, 45))
-                & (completed.index.time <= datetime.time(15, 28))
-            ]
+                    recovery = evaluate_stale_recovery(
+                        in_trade,
+                        latest_bar,
+                        trigger,
+                        sl,
+                        tp,
+                        blackout_bars=blackout_bars,
+                        last_processed_ts=last_processed,
+                        expected_latest_ts=latest_ts,
+                        exchange="NSE",
+                    )
 
-            for ts, bar in post_gate.iterrows():
-                last_processed = ts
-                bar_time = ts.strftime("%H:%M:%S IST")
-                h = float(bar["High"])
-                l = float(bar["Low"])
-                c = float(bar["Close"])
-                last_close = c
-
-                if not in_trade:
-                    if h >= trigger:
-                        # A 1-minute OHLC candle cannot reveal intrabar order.
-                        # If the same candle also crosses the stop, skip this
-                        # ambiguous entry rather than inventing a fill.
-                        if l <= sl:
+                    if recovery["action"] == "RECOVERY_DATA_INCOMPLETE":
+                        if guard.on_incomplete_recovery():
+                            missing_preview = ", ".join(recovery["missing_bars"][:3])
+                            if recovery["missing_count"] > 3:
+                                missing_preview += f" (+{recovery['missing_count'] - 3} more)"
                             msg = (
-                                f"⚠️ [NSE AMBIGUOUS BAR — NO ENTRY] {clean_sym} at {bar_time}: "
-                                f"trigger and stop were both inside one candle. Stand down."
+                                f"⚠️ *[NSE DATA GAP / RECOVERY INCOMPLETE]*\n"
+                                f"• Stock: *{clean_sym}*\n"
+                                f"• Missing Candles: `{recovery['missing_count']}` ({missing_preview})\n"
+                                f"• Action: Signal monitoring paused; cannot safely determine trade state from incomplete data."
                             )
                             print(msg)
                             send_telegram(msg)
+                        process_normal_bars = False
+                    else:
+                        # Recovery succeeded: clear outage & gap alert guards
+                        guard.on_recovery_success()
+                        last_processed = latest_ts
+
+                        if recovery["action"] == "DISCARD_AND_RESUME":
+                            msg = (
+                                f"ℹ️ [NSE DATA RESTORED] {clean_sym}: feed reconnected at {bar_time}. "
+                                f"Blackout candles discarded to prevent retrospective backfilling. "
+                                f"Resuming live forward monitoring."
+                            )
+                            print(msg)
+                            send_telegram(msg)
+                            process_normal_bars = False
+                        elif recovery["action"] == "OUTAGE_EXIT_STOP":
+                            exit_price = recovery["exit_price"]
+                            exit_msg = (
+                                f"🛑 *[NSE PAPER SIGNAL — STOP OUTAGE EXIT]*\n"
+                                f"• Stock: *{clean_sym}*\n"
+                                f"• Observable Exit Price: `₹{exit_price:.2f}`\n"
+                                f"• Reconnection Time: `{bar_time}`\n"
+                                f"• Execution Uncertainty: *TRUE (Stop crossed during data blackout; recorded at observable market price)*"
+                            )
+                            print(exit_msg)
+                            send_telegram(exit_msg)
                             terminal = True
                             break
+                        elif recovery["action"] == "OUTAGE_EXIT_TARGET":
+                            exit_price = recovery["exit_price"]
+                            tp_msg = (
+                                f"🎯 *[NSE PAPER SIGNAL — TARGET LEVEL HIT (POST-OUTAGE)]*\n"
+                                f"• Stock: *{clean_sym}*\n"
+                                f"• Observable Exit Price: `₹{exit_price:.2f}`\n"
+                                f"• Reconnection Time: `{bar_time}`\n"
+                                f"• Execution Uncertainty: *TRUE (Target reached during/after feed outage)*"
+                            )
+                            print(tp_msg)
+                            send_telegram(tp_msg)
+                            terminal = True
+                            break
+                        else:
+                            msg = (
+                                f"ℹ️ [NSE DATA RESTORED] {clean_sym}: feed resumed at {bar_time}. "
+                                f"Trade active (Current: ₹{latest_c:.2f}, SL: ₹{sl:.2f}, TP: ₹{tp:.2f})."
+                            )
+                            print(msg)
+                            send_telegram(msg)
+                            process_normal_bars = False
 
-                        in_trade = True
-                        triggered = True
-                        entry_price = trigger
-                        alert = (
-                            f"🚨 *[NSE PAPER SIGNAL] BREAKOUT LEVEL REACHED*\n"
-                            f"• Stock: *{clean_sym}*\n"
-                            f"• Reference Fill: `₹{entry_price:.2f}`\n"
-                            f"• Time: `{bar_time}`\n"
-                            f"• 1.00% Hard SL: `₹{sl:.2f}`\n"
-                            f"• +2.00% TP Target: `₹{tp:.2f}`\n"
-                            f"• Note: *Signal only; no broker order was placed.*"
-                        )
-                        print(alert)
-                        send_telegram(alert)
-                else:
-                    # If SL and TP touch in the same candle, conservatively assume SL first.
-                    if l <= sl:
-                        exit_msg = (
-                            f"🛑 *[NSE PAPER SIGNAL — STOP LEVEL HIT]*\n"
-                            f"• Stock: *{clean_sym}*\n"
-                            f"• Reference Exit: `₹{sl:.2f}`\n"
-                            f"• Time: `{bar_time}`\n"
-                            f"• Note: *Signal only; no broker order was placed.*"
-                        )
-                        print(exit_msg)
-                        send_telegram(exit_msg)
-                        terminal = True
-                        break
-                    elif h >= tp:
-                        tp_msg = (
-                            f"🎯 *[NSE PAPER SIGNAL — TARGET LEVEL HIT]*\n"
-                            f"• Stock: *{clean_sym}*\n"
-                            f"• Reference Exit: `₹{tp:.2f}`\n"
-                            f"• Time: `{bar_time}`\n"
-                            f"• Note: *Signal only; no broker order was placed.*"
-                        )
-                        print(tp_msg)
-                        send_telegram(tp_msg)
-                        terminal = True
-                        break
+            if process_normal_bars:
+                completed = completed_1m_bars(df, now, IST_ZONE_NAME)
+                post_gate = completed.loc[
+                    (completed.index > last_processed)
+                    & (completed.index.time >= datetime.time(9, 45))
+                    & (completed.index.time <= datetime.time(15, 28))
+                ]
+
+                for ts, bar in post_gate.iterrows():
+                    last_processed = ts
+                    bar_time = ts.strftime("%H:%M:%S IST")
+                    h = float(bar["High"])
+                    l = float(bar["Low"])
+                    c = float(bar["Close"])
+                    last_close = c
+
+                    if not in_trade:
+                        if h >= trigger:
+                            # A 1-minute OHLC candle cannot reveal intrabar order.
+                            # If the same candle also crosses the stop, skip this
+                            # ambiguous entry rather than inventing a fill.
+                            if l <= sl:
+                                msg = (
+                                    f"⚠️ [NSE AMBIGUOUS BAR — NO ENTRY] {clean_sym} at {bar_time}: "
+                                    f"trigger and stop were both inside one candle. Stand down."
+                                )
+                                print(msg)
+                                send_telegram(msg)
+                                terminal = True
+                                break
+
+                            in_trade = True
+                            triggered = True
+                            entry_price = trigger
+                            alert = (
+                                f"🚨 *[NSE PAPER SIGNAL] BREAKOUT LEVEL REACHED*\n"
+                                f"• Stock: *{clean_sym}*\n"
+                                f"• Reference Fill: `₹{entry_price:.2f}`\n"
+                                f"• Time: `{bar_time}`\n"
+                                f"• 1.00% Hard SL: `₹{sl:.2f}`\n"
+                                f"• +2.00% TP Target: `₹{tp:.2f}`\n"
+                                f"• Note: *Signal only; no broker order was placed.*"
+                            )
+                            print(alert)
+                            send_telegram(alert)
+                    else:
+                        # If SL and TP touch in the same candle, conservatively assume SL first.
+                        if l <= sl:
+                            exit_msg = (
+                                f"🛑 *[NSE PAPER SIGNAL — STOP LEVEL HIT]*\n"
+                                f"• Stock: *{clean_sym}*\n"
+                                f"• Reference Exit: `₹{sl:.2f}`\n"
+                                f"• Time: `{bar_time}`\n"
+                                f"• Note: *Signal only; no broker order was placed.*"
+                            )
+                            print(exit_msg)
+                            send_telegram(exit_msg)
+                            terminal = True
+                            break
+                        elif h >= tp:
+                            tp_msg = (
+                                f"🎯 *[NSE PAPER SIGNAL — TARGET LEVEL HIT]*\n"
+                                f"• Stock: *{clean_sym}*\n"
+                                f"• Reference Exit: `₹{tp:.2f}`\n"
+                                f"• Time: `{bar_time}`\n"
+                                f"• Note: *Signal only; no broker order was placed.*"
+                            )
+                            print(tp_msg)
+                            send_telegram(tp_msg)
+                            terminal = True
+                            break
 
         if terminal:
             break
@@ -679,4 +679,14 @@ def main():
             sys.exit(0)
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        if "Telegram" not in str(exc):
+            try:
+                send_telegram(f"❌ [NSE ENGINE CRASH] {type(exc).__name__}: {exc}")
+            except Exception:
+                pass
+        raise
