@@ -152,5 +152,192 @@ class TestTelegramResilience(unittest.TestCase):
         self.assertEqual(res["ok"], True)
 
 
+    def test_nse_send_telegram_network_error_retry(self):
+        """Verify that a ConnectionResetError is retried and succeeds on the second attempt."""
+        attempts = 0
+
+        def mock_urlopen(req, timeout=15):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise urllib.error.URLError("[Errno 104] Connection reset by peer")
+            mock_resp = MagicMock()
+            mock_resp.read.return_value = json.dumps({"ok": True, "result": {"message_id": 9999}}).encode("utf-8")
+            mock_resp.__enter__.return_value = mock_resp
+            return mock_resp
+
+        with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+            with patch("time.sleep"):
+                res = nse_runner.send_telegram("Test message")
+
+        self.assertEqual(attempts, 2)
+        self.assertEqual(res, {"ok": True, "message_id": 9999})
+
+    def test_nse_send_telegram_retry_exhaustion(self):
+        """Verify that 3 consecutive network errors raise RuntimeError."""
+        def mock_urlopen(req, timeout=15):
+            raise urllib.error.URLError("[Errno 104] Connection reset by peer")
+
+        with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+            with patch("time.sleep"):
+                with self.assertRaises(RuntimeError) as ctx:
+                    nse_runner.send_telegram("Test message")
+        self.assertIn("Telegram alert delivery failed", str(ctx.exception))
+
+    def test_nse_send_telegram_http_429_retry_after(self):
+        """Verify that HTTP 429 with retry_after sleeps and retries."""
+        attempts = 0
+
+        def mock_urlopen(req, timeout=15):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise urllib.error.HTTPError(
+                    url="https://api.telegram.org",
+                    code=429,
+                    msg="Too Many Requests",
+                    hdrs=None,
+                    fp=io.BytesIO(b'{"ok":false,"error_code":429,"parameters":{"retry_after":5}}'),
+                )
+            mock_resp = MagicMock()
+            mock_resp.read.return_value = json.dumps({"ok": True, "result": {"message_id": 1111}}).encode("utf-8")
+            mock_resp.__enter__.return_value = mock_resp
+            return mock_resp
+
+        with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+            with patch("time.sleep") as mock_sleep:
+                res = nse_runner.send_telegram("Test message")
+        self.assertEqual(attempts, 2)
+        mock_sleep.assert_called_once_with(5)
+        self.assertEqual(res, {"ok": True, "message_id": 1111})
+
+    def test_nse_send_telegram_http_5xx_retry(self):
+        """Verify that HTTP 500 is retried."""
+        attempts = 0
+
+        def mock_urlopen(req, timeout=15):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise urllib.error.HTTPError(
+                    url="https://api.telegram.org",
+                    code=500,
+                    msg="Internal Server Error",
+                    hdrs=None,
+                    fp=io.BytesIO(b'{"ok":false}'),
+                )
+            mock_resp = MagicMock()
+            mock_resp.read.return_value = json.dumps({"ok": True, "result": {"message_id": 2222}}).encode("utf-8")
+            mock_resp.__enter__.return_value = mock_resp
+            return mock_resp
+
+        with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+            with patch("time.sleep"):
+                res = nse_runner.send_telegram("Test message")
+        self.assertEqual(attempts, 2)
+        self.assertEqual(res, {"ok": True, "message_id": 2222})
+
+    def test_nse_send_telegram_non_parse_400_no_fallback(self):
+        """Verify that a 400 with a non-parse description does not fall back."""
+        def mock_urlopen(req, timeout=15):
+            raise urllib.error.HTTPError(
+                url="https://api.telegram.org",
+                code=400,
+                msg="Bad Request",
+                hdrs=None,
+                fp=io.BytesIO(b'{"ok":false,"description":"Bad Request: chat not found"}'),
+            )
+
+        with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+            with self.assertRaises(RuntimeError) as ctx:
+                nse_runner.send_telegram("Test message")
+        self.assertIn("Telegram alert delivery failed", str(ctx.exception))
+
+    def test_nse_send_telegram_http_200_ok_false(self):
+        """Verify that HTTP 200 with ok:false is permanent."""
+        def mock_urlopen(req, timeout=15):
+            mock_resp = MagicMock()
+            mock_resp.read.return_value = json.dumps({"ok": False, "description": "Bad Request: something"}).encode("utf-8")
+            mock_resp.__enter__.return_value = mock_resp
+            return mock_resp
+
+        with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+            with self.assertRaises(RuntimeError) as ctx:
+                nse_runner.send_telegram("Test message")
+        self.assertIn("Telegram alert delivery failed", str(ctx.exception))
+
+    def test_nse_send_telegram_description_null(self):
+        """Verify that a 400 with description:null still falls back to plain text."""
+        attempts = 0
+
+        def mock_urlopen(req, timeout=15):
+            nonlocal attempts
+            attempts += 1
+            payload = json.loads(req.data.decode("utf-8"))
+            if "parse_mode" in payload:
+                raise urllib.error.HTTPError(
+                    url="https://api.telegram.org",
+                    code=400,
+                    msg="Bad Request",
+                    hdrs=None,
+                    fp=io.BytesIO(b'{"ok":false,"description":null}'),
+                )
+            mock_resp = MagicMock()
+            mock_resp.read.return_value = json.dumps({"ok": True, "result": {"message_id": 3333}}).encode("utf-8")
+            mock_resp.__enter__.return_value = mock_resp
+            return mock_resp
+
+        with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+            res = nse_runner.send_telegram("Test message")
+        self.assertEqual(attempts, 2)
+        self.assertEqual(res, {"ok": True, "message_id": 3333})
+
+    def test_us_send_telegram_network_error_retry(self):
+        """Verify that the US runner retries on network error."""
+        attempts = 0
+
+        def mock_urlopen(req, timeout=10):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise urllib.error.URLError("[Errno 104] Connection reset by peer")
+            mock_resp = MagicMock()
+            mock_resp.read.return_value = json.dumps({"ok": True, "result": {"message_id": 4444}}).encode("utf-8")
+            mock_resp.__enter__.return_value = mock_resp
+            return mock_resp
+
+        with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+            with patch("time.sleep"):
+                res = us_runner.send_telegram("Test message")
+        self.assertEqual(attempts, 2)
+        self.assertEqual(res["ok"], True)
+
+    def test_us_send_telegram_http_429_retry_after(self):
+        """Verify that the US runner respects retry_after on 429."""
+        attempts = 0
+
+        def mock_urlopen(req, timeout=10):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise urllib.error.HTTPError(
+                    url="https://api.telegram.org",
+                    code=429,
+                    msg="Too Many Requests",
+                    hdrs=None,
+                    fp=io.BytesIO(b'{"ok":false,"error_code":429,"parameters":{"retry_after":3}}'),
+                )
+            mock_resp = MagicMock()
+            mock_resp.read.return_value = json.dumps({"ok": True, "result": {"message_id": 5555}}).encode("utf-8")
+            mock_resp.__enter__.return_value = mock_resp
+            return mock_resp
+
+        with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+            with patch("time.sleep") as mock_sleep:
+                res = us_runner.send_telegram("Test message")
+        self.assertEqual(attempts, 2)
+        mock_sleep.assert_called_once_with(3)
+        self.assertEqual(res["ok"], True)
+
 if __name__ == "__main__":
     unittest.main()

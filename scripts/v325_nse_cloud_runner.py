@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import http.client
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -75,6 +76,29 @@ USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 # -----------------------------------------------------------------------------
 # TELEGRAM DISPATCHER
 # -----------------------------------------------------------------------------
+def _telegram_retry_after(body_bytes: bytes, http_err: urllib.error.HTTPError) -> int | None:
+    """Read Telegram's retry_after hint from a 429 response body or header."""
+    try:
+        data = json.loads(body_bytes.decode("utf-8", errors="ignore"))
+        value = data.get("parameters", {}).get("retry_after")
+        if value is not None and not isinstance(value, bool):
+            return max(0, min(int(value), 120))
+    except (ValueError, TypeError, json.JSONDecodeError):
+        pass
+    except Exception:
+        pass
+    try:
+        if http_err.headers:
+            header_val = http_err.headers.get("Retry-After")
+            if header_val is not None:
+                return max(0, min(int(header_val), 120))
+    except (ValueError, TypeError):
+        pass
+    except Exception:
+        pass
+    return None
+
+
 def send_telegram(text: str) -> dict[str, Any]:
     token = os.getenv("AUTOMATION_TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("AUTOMATION_TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID")
@@ -82,45 +106,134 @@ def send_telegram(text: str) -> dict[str, Any]:
         raise RuntimeError("[TELEGRAM FAILED] Missing bot token or chat ID; aborting so the workflow cannot report a false-green run.")
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = json.dumps({
+    markdown_payload = json.dumps({
         "chat_id": chat_id,
         "text": text,
         "parse_mode": "Markdown",
         "disable_web_page_preview": True,
     }).encode("utf-8")
-    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json", "User-Agent": USER_AGENT})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        if data.get("ok") is not True:
-            raise RuntimeError(data.get("description", "Telegram API rejected the message"))
-        msg_id = data.get("result", {}).get("message_id")
-        print(f"[Telegram Sent - msg_id {msg_id}] {text.splitlines()[0]}")
-        return {"ok": True, "message_id": msg_id}
-    except urllib.error.HTTPError as http_err:
-        if http_err.code == 400:
-            print(f"[Telegram Formatting Warning: HTTP 400] Markdown parse failed; retrying as plain text...")
+    plain_payload = json.dumps({
+        "chat_id": chat_id,
+        "text": text,
+        "disable_web_page_preview": True,
+    }).encode("utf-8")
+
+    last_error: Exception | None = None
+    use_plain = False
+    for attempt in range(1, 4):  # max 3 attempts
+        retryable = False
+        delay = 2 ** (attempt - 1)  # 1s, then 2s default backoff
+
+        payload = plain_payload if use_plain else markdown_payload
+        try:
+            req = urllib.request.Request(url, data=payload,
+                                        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if data.get("ok") is True:
+                msg_id = data.get("result", {}).get("message_id")
+                print(f"[Telegram Sent - msg_id {msg_id}] {text.splitlines()[0] if text.splitlines() else text}")
+                return {"ok": True, "message_id": msg_id}
+            # API-level rejection (HTTP 200 but ok is false) -> permanent
+            last_error = RuntimeError(data.get("description", "Telegram API rejected the message"))
+            break
+        except urllib.error.HTTPError as http_err:
+            body_bytes = http_err.read()
+            description = ""
             try:
-                plain_payload = json.dumps({
-                    "chat_id": chat_id,
-                    "text": text,
-                    "disable_web_page_preview": True,
-                }).encode("utf-8")
-                plain_req = urllib.request.Request(url, data=plain_payload, headers={"Content-Type": "application/json", "User-Agent": USER_AGENT})
-                with urllib.request.urlopen(plain_req, timeout=15) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                if data.get("ok") is True:
-                    msg_id = data.get("result", {}).get("message_id")
-                    print(f"[Telegram Sent (Plain Text Fallback) - msg_id {msg_id}] {text.splitlines()[0]}")
-                    return {"ok": True, "message_id": msg_id}
-            except Exception as fallback_err:
-                print(f"[Telegram Plain Text Fallback Error: {fallback_err}] {text.splitlines()[0]}")
-                raise RuntimeError("Telegram alert delivery failed; stopping the signal engine.") from fallback_err
-        print(f"[Telegram Error: {http_err}] {text.splitlines()[0]}")
-        raise RuntimeError("Telegram alert delivery failed; stopping the signal engine.") from http_err
-    except Exception as ex:
-        print(f"[Telegram Error: {ex}] {text.splitlines()[0]}")
-        raise RuntimeError("Telegram alert delivery failed; stopping the signal engine.") from ex
+                body_json = json.loads(body_bytes.decode("utf-8", errors="ignore"))
+                description = body_json.get("description") or ""
+            except Exception:
+                pass
+
+            if http_err.code == 400:
+                if use_plain:
+                    # Plain text got 400 -> permanent, no more fallback
+                    last_error = http_err
+                    break
+                # Markdown got 400 -> check if it is a known parse error
+                desc_lower = description.lower()
+                is_parse_error = (not desc_lower) or any(phrase in desc_lower for phrase in (
+                    "can't parse entities",
+                    "cant parse entities",
+                    "can't find end of the entity",
+                    "cant find end of the entity",
+                ))
+                if is_parse_error:
+                    use_plain = True
+                    # Try plain-text fallback immediately in this attempt
+                    try:
+                        plain_req = urllib.request.Request(url, data=plain_payload,
+                                                          headers={"Content-Type": "application/json", "User-Agent": USER_AGENT})
+                        with urllib.request.urlopen(plain_req, timeout=15) as resp:
+                            data = json.loads(resp.read().decode("utf-8"))
+                        if data.get("ok") is True:
+                            msg_id = data.get("result", {}).get("message_id")
+                            print(f"[Telegram Sent (Plain Text Fallback) - msg_id {msg_id}] {text.splitlines()[0] if text.splitlines() else text}")
+                            return {"ok": True, "message_id": msg_id}
+                        # Plain text also rejected by API -> permanent
+                        last_error = RuntimeError(data.get("description", "Telegram API rejected the plain-text message"))
+                        break
+                    except urllib.error.HTTPError as plain_http_err:
+                        plain_body = plain_http_err.read()
+                        if plain_http_err.code == 429:
+                            retry_after = _telegram_retry_after(plain_body, plain_http_err)
+                            delay = retry_after if retry_after is not None else delay
+                            last_error = plain_http_err
+                            retryable = True
+                        elif plain_http_err.code in (401, 403):
+                            raise RuntimeError("Telegram alert delivery failed; stopping the signal engine.") from plain_http_err
+                        elif 500 <= plain_http_err.code < 600:
+                            last_error = plain_http_err
+                            retryable = True
+                        else:
+                            last_error = plain_http_err
+                            break
+                    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException) as net_err:
+                        last_error = net_err
+                        retryable = True
+                    except Exception as fallback_err:
+                        last_error = fallback_err
+                        break
+                else:
+                    # Non-parse 400 -> permanent, no fallback
+                    last_error = http_err
+                    break
+            elif http_err.code == 429:
+                retry_after = _telegram_retry_after(body_bytes, http_err)
+                delay = retry_after if retry_after is not None else delay
+                last_error = http_err
+                retryable = True
+            elif http_err.code in (401, 403):
+                # Permanent auth errors -> fail immediately
+                raise RuntimeError("Telegram alert delivery failed; stopping the signal engine.") from http_err
+            elif 500 <= http_err.code < 600:
+                last_error = http_err
+                retryable = True
+            else:
+                # other 4xx -> permanent
+                last_error = http_err
+                break
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException) as net_err:
+            # Network errors, connection reset, timeouts -> retryable
+            last_error = net_err
+            retryable = True
+        except Exception as ex:
+            # Unknown error -> treat as permanent to avoid masking
+            last_error = ex
+            break
+
+        if retryable and attempt < 3:
+            print(f"[Telegram Retry {attempt}/3] {text.splitlines()[0] if text.splitlines() else text}: {last_error}; retrying in {delay}s")
+            time.sleep(delay)
+            continue
+
+        # Not retryable, or final attempt reached
+        break
+
+    # All attempts exhausted -> fail-closed (unchanged behaviour)
+    print(f"[Telegram Error: {last_error}] {text.splitlines()[0] if text.splitlines() else text}")
+    raise RuntimeError("Telegram alert delivery failed; stopping the signal engine.") from last_error
 
 # -----------------------------------------------------------------------------
 # MARKET DATA HELPERS
