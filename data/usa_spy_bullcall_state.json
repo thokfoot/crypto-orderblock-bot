@@ -1,13 +1,6 @@
 {
-  "capital": 911.44,
-  "active_trade": {
-    "symbol": "SPY",
-    "strategy": "spy_bullcall",
-    "structure": "Bull Call Spread (731/733)",
-    "entry_spot": 730.5850219726562,
-    "entry_cost": 120.0,
-    "entry_time": "2026-12-21 10:15:00 EST"
-  },
+  "capital": 923.35,
+  "active_trade": null,
   "last_trade_date": "2026-12-21",
-  "updated_at": "2026-12-21T15:15:03.974661+00:00"
+  "updated_at": "2026-12-21T21:47:44.912499+00:00"
 }
