@@ -1,5 +1,5 @@
 {
-  "capital": 1981.19,
+  "capital": 2014.22,
   "strategies": {
     "spy_bullcall": {
       "name": "SPY Bull-Call 10:15/15:30",
@@ -9,19 +9,12 @@
     },
     "qqq_bullcall": {
       "name": "QQQ Bull-Call 10:15/15:30",
-      "capital": 1057.84,
-      "active_trade": {
-        "symbol": "QQQ",
-        "strategy": "qqq_bullcall",
-        "structure": "Bull Call Spread (676/678)",
-        "entry_spot": 675.6799926757812,
-        "entry_cost": 120.0,
-        "entry_time": "2026-12-21 10:15:00 EST"
-      },
+      "capital": 1090.88,
+      "active_trade": null,
       "last_trade_date": "2026-12-21"
     }
   },
   "last_update_id": 628970452,
   "last_spot_price": null,
-  "updated_at": "2026-12-21T21:47:44.912308+00:00"
+  "updated_at": "2026-12-21T21:47:47.445199+00:00"
 }
