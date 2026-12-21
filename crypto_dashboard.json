@@ -2,7 +2,7 @@
   "capital": 1995.75,
   "funding_capital": 1000.0,
   "funding_yield_accrued": 6.29,
-  "funding_last_settlement_ms": 1797797859654,
+  "funding_last_settlement_ms": 1797821151106,
   "carry_notional": {
     "BTCUSDT": 500.0,
     "ETHUSDT": 500.0
@@ -13,13 +13,13 @@
       "in_position": false,
       "entry_price": null,
       "equity": 489.4617585879354,
-      "last_price": 47076.66
+      "last_price": 46442.97
     },
     "ETHUSDT": {
       "in_position": false,
       "entry_price": null,
       "equity": 500.0,
-      "last_price": 1564.01
+      "last_price": 1541.58
     }
   },
   "trend_regime": {
@@ -27,12 +27,12 @@
     "ETHUSDT": "CASH"
   },
   "trend_last_eval_ms": {
-    "BTCUSDT": 1797724799999,
-    "ETHUSDT": 1797724799999
+    "BTCUSDT": 1797811199999,
+    "ETHUSDT": 1797811199999
   },
   "open_positions": {},
   "total_trades": 286,
   "last_update_id": 159576215,
   "engine": "carry+trend v1",
-  "updated_at": "2026-12-20T20:17:45.447254+00:00"
+  "updated_at": "2026-12-21T02:45:56.382062+00:00"
 }
