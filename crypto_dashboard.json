@@ -2,7 +2,7 @@
   "capital": 1995.93,
   "funding_capital": 1000.0,
   "funding_yield_accrued": 6.47,
-  "funding_last_settlement_ms": 1798083825196,
+  "funding_last_settlement_ms": 1798098385422,
   "carry_notional": {
     "BTCUSDT": 500.0,
     "ETHUSDT": 500.0
@@ -34,5 +34,5 @@
   "total_trades": 294,
   "last_update_id": 159576215,
   "engine": "carry+trend v1",
-  "updated_at": "2026-12-24T03:43:51.134448+00:00"
+  "updated_at": "2026-12-24T07:46:31.222354+00:00"
 }
