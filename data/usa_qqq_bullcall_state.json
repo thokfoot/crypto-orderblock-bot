@@ -1,13 +1,6 @@
 {
-  "capital": 1104.64,
-  "active_trade": {
-    "symbol": "QQQ",
-    "strategy": "qqq_bullcall",
-    "structure": "Bull Call Spread (677/679)",
-    "entry_spot": 676.6881713867188,
-    "entry_cost": 120.0,
-    "entry_time": "2026-12-28 10:21:05 EST"
-  },
+  "capital": 1133.07,
+  "active_trade": null,
   "last_trade_date": "2026-12-28",
-  "updated_at": "2026-12-28T23:28:29.626599+00:00"
+  "updated_at": "2026-12-28T23:28:31.609380+00:00"
 }
